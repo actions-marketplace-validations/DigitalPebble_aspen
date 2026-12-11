@@ -3,20 +3,26 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
-    paths-ignore:
-      - 'README.md'
-      - '.github/**'
-      - 'docs/**'
-      - 'METHODOLOGY.md'
-      - 'scripts/build-site.sh'
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'resources/config.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/rust.yml'
   pull_request:
     branches: [ "main" ]
-    paths-ignore:
-      - 'README.md'
-      - '.github/**'
-      - 'docs/**'
-      - 'METHODOLOGY.md'
-      - 'scripts/build-site.sh'
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'resources/config.json'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/rust.yml'
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - name: Build
       run: cargo build --verbose
     - name: Run tests

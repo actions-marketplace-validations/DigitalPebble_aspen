@@ -2,8 +2,12 @@
 
 # Aspen - GitHub Actions Carbon Estimator
 
+[![CI Pipeline](https://raw.githubusercontent.com/bundesverband-green-software/landscape/refs/heads/main/badges/ci-pipeline.svg)](https://landscape.bundesverband-green-software.de)
+
 [![CI CO2eq](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/DigitalPebble/aspen/badges/badge.json)](https://github.com/DigitalPebble/aspen)
 [![CI CO2eq billing](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/DigitalPebble/aspen/badges/badge-billing.json)](https://github.com/DigitalPebble/aspen)
+[![CI water](https://img.shields.io/badge/dynamic/json?url=https://raw.githubusercontent.com/DigitalPebble/aspen/badges/badge.json&query=$.water_cooling_l&label=CI%20%F0%9F%92%A7&suffix=%20L&color=blue)](https://github.com/DigitalPebble/aspen)
+[![CI energy](https://img.shields.io/badge/dynamic/json?url=https://raw.githubusercontent.com/DigitalPebble/aspen/badges/badge.json&query=$.energy_wh&label=CI%20%E2%9A%A1&suffix=%20Wh&color=yellow)](https://github.com/DigitalPebble/aspen)
 
 Aspen estimates the energy use, carbon emissions and water consumption of GitHub Actions for a repository, an organisation or a personal account. It reads either the jobs of your workflow runs or the GitHub billing report, applies a carbon estimation model (see [Methodology](#methodology)) and writes a JSON report, a markdown summary and an optional badge.
 
@@ -30,7 +34,7 @@ Data centres use a growing share of the world's electricity, and a large part of
 | Self-hosted and larger runners | reported, but no estimate | as billed |
 | Storage | not included | included |
 | Per-workflow breakdown | yes, grouped by workflow file | no, the billing API does not expose workflows |
-| Period | last `days` days, at most 5,000 runs | last `days` days, or any year, month or day via `--year`, `--month`, `--day` (CLI only) |
+| Period | last `days` days (a rolling window ending now) | last `days` days, or any year, month or day via `--year`, `--month`, `--day` (CLI only) |
 | Coverage | the repository the token belongs to | the whole organisation |
 | Token | built-in `GITHUB_TOKEN` | organisation `Administration` (read) |
 | API requests | one per workflow run, plus one per 100 runs listed | one per calendar month in the period |
@@ -41,14 +45,12 @@ Data centres use a growing share of the world's electricity, and a large part of
 
 ## 1. GitHub Action with the `jobs` source
 
-Pin the action to a [release](https://github.com/DigitalPebble/aspen/releases) tag. The prebuilt binary is downloaded and its SHA-256 checksum verified, so there is no Rust toolchain and no build step. The archive's build attestation is also checked with `gh attestation verify` (releases from 1.4.1 on).
+Pin the action to a [release](https://github.com/DigitalPebble/aspen/releases) tag. The prebuilt binary is downloaded and its SHA-256 checksum verified, so there is no Rust toolchain and no build step. The archive's build attestation is also checked with `gh attestation verify`, and only attestations produced by this repository's `release.yml` workflow are accepted.
 
-To pin to a commit SHA, also set `version` to the matching tag, otherwise the action fails:
+When pinned to a commit SHA, the action downloads the release matching the version in its own `Cargo.toml`, so no extra input is needed:
 
 ```yaml
-  - uses: DigitalPebble/aspen@<sha> # v1.4.1
-    with:
-      version: v1.4.1
+  - uses: DigitalPebble/aspen@<sha>
 ```
 
 ```yaml
@@ -61,7 +63,9 @@ steps:
 
 The action analyses the jobs of this repository's workflow runs with the built-in `GITHUB_TOKEN`. The token can only see this repository, and the data it reads is already visible to anyone who can see its Actions runs, so the risk is low.
 
-The built-in token is limited by GitHub to 1,000 API requests per hour (15,000 on GitHub Enterprise Cloud), and the `jobs` source needs about one request per workflow run. Above roughly 950 runs in the period, Aspen hits the limit, prints an error and exits with a non-zero code, without writing the report or the summary. Pass a personal access token (5,000 requests per hour) as `github_token`, lower `days`, or switch to the `billing` source, which needs far fewer requests.
+The built-in token is limited by GitHub to 1,000 API requests per hour (15,000 on GitHub Enterprise Cloud), and the `jobs` source needs about one request per workflow run. Before fetching any job, Aspen reads the remaining quota and, if it is lower than the number of runs in the period, prints an error and exits with a non-zero code, without writing the report or the summary. If the quota runs out during the fetch anyway (runs with more than 100 jobs need extra requests, and other workflows may share the token), it fails the same way. Pass a personal access token (5,000 requests per hour) as `github_token`, lower `days`, or switch to the `billing` source, which needs far fewer requests.
+
+Aspen lists at most 5,000 runs per report. If the period holds more (or GitHub cannot return all the runs of a time slice), it exits with an error and suggests reducing `days`, rather than reporting partial data.
 
 | Input | Default | Description |
 |-------|---------|-------------|
@@ -72,7 +76,7 @@ The built-in token is limited by GitHub to 1,000 API requests per hour (15,000 o
 | `badge_path` | `badge.json` | Where the badge JSON is written (empty to skip) |
 | `publish_badge` | `false` | Commit the badge file to `badge_branch` of this repository (needs `contents: write`) |
 | `badge_branch` | `badges` | Branch the badge is published to. Created if missing |
-| `version` | the action's tag | Release to download, e.g. `v1.4.1`, `v1` (newest 1.x.y) or `latest`. Required when pinning to a SHA |
+| `version` | the action's tag | Release to download, e.g. `v1.5.0`, `v1` (newest 1.x.y) or `latest`. When pinned to a SHA, the version in the action's `Cargo.toml` |
 
 | Output | Description |
 |--------|-------------|
@@ -102,8 +106,23 @@ steps:
 The action writes a [shields.io endpoint](https://shields.io/badges/endpoint-badge) file with the estimated emissions over the analysed period:
 
 ```json
-{"schemaVersion":1,"label":"CI CO2eq (30d)","message":"1.20 kgCO2e","color":"c0c0c0"}
+{
+  "aspen_version": "1.5.0",
+  "co2eq_g": 25.295,
+  "color": "c0c0c0",
+  "energy_wh": 65.685,
+  "label": "CI CO2eq (30d)",
+  "message": "25.3 gCO2e",
+  "minutes": 303,
+  "period": "30d",
+  "schemaVersion": 1,
+  "source": "jobs",
+  "water_cooling_l": 0.022,
+  "water_electricity_l": 0.235
+}
 ```
+
+shields.io reads the first four keys and ignores the others. These hold the totals behind the badge and the version of Aspen that produced them.
 
 The colour shows how the data was obtained: **silver** for the `jobs` source (inferred) and **gold** for the `billing` source (as billed).
 
@@ -130,7 +149,72 @@ Then add this to your README, replacing `OWNER/REPO` with your repository (and `
 [![CI CO2eq](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/OWNER/REPO/badges/badge.json)](https://github.com/DigitalPebble/aspen)
 ```
 
+To show another figure, use the shields.io [dynamic JSON badge](https://shields.io/badges/dynamic-json-badge) with a query on one of the totals. For example, the water used to cool the data centres:
+
+```markdown
+[![CI water](https://img.shields.io/badge/dynamic/json?url=https://raw.githubusercontent.com/OWNER/REPO/badges/badge.json&query=$.water_cooling_l&label=CI%20%F0%9F%92%A7&suffix=%20L&color=blue)](https://github.com/DigitalPebble/aspen)
+```
+
+Or the energy used, in watt-hours:
+
+```markdown
+[![CI energy](https://img.shields.io/badge/dynamic/json?url=https://raw.githubusercontent.com/OWNER/REPO/badges/badge.json&query=$.energy_wh&label=CI%20%E2%9A%A1&suffix=%20Wh&color=yellow)](https://github.com/DigitalPebble/aspen)
+```
+
+The labels use an emoji, URL-encoded: `%F0%9F%92%A7` is 💧 and `%E2%9A%A1` is ⚡. They are drawn with the font of the viewer's system, so they can look different from one device to another.
+
+Each run that changes the totals adds a commit to the badge branch, so its history gives the footprint of the project over time. A new `aspen_version` can come with a change of methodology, so compare figures across versions with care.
+
 The figures cover a rolling period, so a weekly schedule is usually enough. The badge only works for public repositories, as shields.io cannot read the badge branch of a private one. Keep this workflow restricted like any other with write access.
+
+### Without a badge branch
+
+Some projects cannot or do not want a `badges` branch, for example because of a branch policy. They can upload the badge as an artifact of the run instead, and let Aspen fetch it. The job then only needs `actions: read`, and nothing is written to your repository:
+
+```yaml
+permissions:
+  actions: read
+
+steps:
+  - uses: DigitalPebble/aspen@v1
+    id: aspen
+  - uses: actions/upload-artifact@v7
+    with:
+      path: ${{ steps.aspen.outputs.badge-path }}
+      archive: false
+```
+
+With `archive: false` the artifact is the unzipped `badge.json` and takes the name of the file. This needs `actions/upload-artifact@v7`. With an older version, the file is zipped and you add `file: badge.json` to your entry below.
+
+Then open a pull request against the `badges` branch of this repository, adding an entry to [adopters-nobadge.yml](https://github.com/DigitalPebble/aspen/blob/badges/adopters-nobadge.yml) (the quickest way is to [edit the file on GitHub](https://github.com/DigitalPebble/aspen/edit/badges/adopters-nobadge.yml)):
+
+```yaml
+- repo: OWNER/REPO
+  repository_id: 123456789
+  workflow: carbon.yml
+  branch: main
+  artifact: badge.json
+```
+
+| Field | Meaning |
+|---|---|
+| `repo` | Your repository, as `owner/name` |
+| `repository_id` | The numeric id of your repository, from `gh api repos/OWNER/REPO --jq .id`. It stops the badge from being published for a different repository if yours is renamed or deleted and the name is reused |
+| `workflow` | File name of the workflow that runs Aspen |
+| `branch` | The branch the runs must be triggered on, normally your default branch. Runs from other branches and from pull requests are ignored |
+| `artifact` | Name of the artifact with the badge, `badge.json` unless you set `name` or `badge_path` otherwise |
+| `file` | Optional. The file inside the artifact, when it is zipped. Defaults to `artifact` |
+| `output` | Optional. Name of the published badge, `carbon.json` by default. Use `carbon-billing.json` if you also publish the billing badge |
+
+The workflow [adopters-badges.yml](.github/workflows/adopters-badges.yml) runs every Monday at 18:00 UTC. For each entry it takes the latest successful run on `schedule` or `workflow_dispatch` of the given workflow and branch, downloads the artifact, checks its digest and the content of the badge, and publishes it to `badge/OWNER/REPO/carbon.json` on the `badges` branch. A run is processed only once, and entries that fail the checks are skipped. Schedule your own workflow before Monday 18:00 UTC, so that the badge is fresh when it is collected. Your repository must be public.
+
+Your badge is then at:
+
+```markdown
+[![CI CO2eq](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/DigitalPebble/aspen/badges/badge/OWNER/REPO/carbon.json)](https://github.com/DigitalPebble/aspen)
+```
+
+To be counted in the [adopters list](ADOPTERS.md), add your project there with this URL as the link, as described in [Add your project](#add-your-project-to-the-adopters-list).
 
 ## 2. GitHub Action with the `billing` source
 
@@ -174,11 +258,11 @@ The CLI is for administrators who want data for the **entire organisation**, and
 
 ### Install
 
-Binaries exist for Linux (x86_64, aarch64), macOS (aarch64) and Windows (x86_64). Download the archive for your platform from the [latest release](https://github.com/DigitalPebble/aspen/releases/latest). Assets are named `aspen-<tag>-<target>.tar.gz` (`.zip` on Windows), each with a `.sha256` checksum file. On Linux x86_64:
+Binaries exist for Linux (x86_64, aarch64), macOS (aarch64) and Windows (x86_64). Download the archive for your platform from the [latest release](https://github.com/DigitalPebble/aspen/releases/latest). Assets are named `aspen-<tag>-<target>.tar.gz` (`.zip` on Windows), each with a checksum file named `aspen-<tag>-<target>.sha256`. On Linux x86_64:
 
 ```bash
-curl -LO https://github.com/DigitalPebble/aspen/releases/latest/download/aspen-v1.0.0-x86_64-unknown-linux-gnu.tar.gz
-tar xzf aspen-v1.0.0-x86_64-unknown-linux-gnu.tar.gz
+curl -LO https://github.com/DigitalPebble/aspen/releases/latest/download/aspen-v1.5.0-x86_64-unknown-linux-gnu.tar.gz
+tar xzf aspen-v1.5.0-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Put the `aspen` binary somewhere on your `PATH`. To build from source instead, install a [Rust toolchain](https://rustup.rs/) and run:
@@ -307,6 +391,24 @@ Once you have a first report, a few changes can bring the numbers down.
 3. Run jobs on ARM runners where your code supports it, for example `ubuntu-24.04-arm`. In Aspen's model a 4 vCPU ARM Ubuntu runner draws 6.66 W against 11.52 W for the x86 one, a little over half. These figures come from instance types of other cloud providers (Scaleway for ARM, Azure for x86) and not from GitHub's own hardware, so treat the saving as an estimate. It also assumes the job takes about as long on both architectures, so compare durations after switching.
 4. Cache dependencies and build outputs, so jobs spend less time downloading and compiling the same things.
 5. Pick the smallest runner that does the job, and stop long jobs as soon as they fail.
+
+## Adopters
+
+Projects that run Aspen on a public repository are listed in [ADOPTERS.md](ADOPTERS.md).
+
+[![Aspen adopters](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/DigitalPebble/aspen/badges/adopters.json)](ADOPTERS.md)
+
+The badge shows the number of listed projects and their combined emissions over 30 days. Each badge is scaled to a daily rate from its `period` and multiplied by 30. Badges without `co2eq_g` (older Aspen versions) are counted as adopters but add nothing to the emissions. The workflow [adopters.yml](.github/workflows/adopters.yml) refreshes it weekly and whenever the list changes.
+
+### Add your project to the adopters list
+
+Once your workflow publishes a badge, open a pull request that adds one line to [ADOPTERS.md](ADOPTERS.md):
+
+```markdown
+- [Project name](https://github.com/OWNER/REPO/blob/badges/badge.json)
+```
+
+Replace `OWNER/REPO` with your repository, keep the list in alphabetical order, and use `badge-billing.json` if you publish the billing badge. If your badge is collected by Aspen instead of living on a branch of your repository (see [Without a badge branch](#without-a-badge-branch)), use `https://github.com/DigitalPebble/aspen/blob/badges/badge/OWNER/REPO/carbon.json` as the link. The quickest way is to [edit the file on GitHub](https://github.com/DigitalPebble/aspen/edit/main/ADOPTERS.md), which forks the repository and opens the pull request for you. Then pick the `adopter.md` template from the template list on the pull request page, or paste its [checklist](.github/PULL_REQUEST_TEMPLATE/adopter.md) in the description.
 
 ## Methodology
 

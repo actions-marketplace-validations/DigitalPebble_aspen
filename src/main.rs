@@ -122,10 +122,10 @@ fn main() -> Result<()> {
         .map(model::parse_repository)
         .transpose()?;
 
-    // The badge is gold when the data is billing data (from the billing API, which
-    // needs a key with organization access, or from a file) and silver for the
-    // jobs source, which is less accurate.
-    let mut badge_color = summary::BADGE_COLOR_JOBS;
+    // The data is billing data when it comes from the billing API (which needs a key
+    // with organization access) or from a file. The badge is gold for billing data and
+    // silver for the jobs source, which is less accurate.
+    let mut badge_source = summary::SOURCE_JOBS;
     let mut badge_period = String::new();
 
     let bill = if filter_mode {
@@ -138,7 +138,7 @@ fn main() -> Result<()> {
         println!("Loading billing data from file: {}", input_path);
         let bill = ActionsBill::from_file(Path::new(input_path))?;
         println!("Loaded {} usage items", bill.usage_items.len());
-        badge_color = summary::BADGE_COLOR_BILLING;
+        badge_source = summary::SOURCE_BILLING;
         bill
     } else if matches!(cli.source, Source::Jobs) {
         if cli.year.is_some() || cli.month.is_some() || cli.day.is_some() {
@@ -184,7 +184,7 @@ fn main() -> Result<()> {
             };
             fetch_billing_usage(token, &account, cli.year, cli.month, cli.day)?
         };
-        badge_color = summary::BADGE_COLOR_BILLING;
+        badge_source = summary::SOURCE_BILLING;
         println!("Loaded {} usage items", bill.usage_items.len());
         bill
     };
@@ -225,7 +225,10 @@ fn main() -> Result<()> {
             if let Some(parent) = Path::new(path).parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(path, summary::badge_json(&bill, &badge_period, badge_color))?;
+            fs::write(
+                path,
+                summary::badge_json(&bill, &badge_period, badge_source),
+            )?;
             println!("Badge saved to: {}", path);
         }
     }
@@ -350,7 +353,21 @@ fn fetch_billing_usage(
     ActionsBill::from_json(&body)
 }
 
-const MAX_RUN_PAGES: u32 = 50;
+/// GitHub returns at most this many results for a filtered runs query, whatever the pagination.
+const RUNS_QUERY_CAP: usize = 1000;
+const RUN_PAGE_SIZE: usize = 100;
+/// Most runs Aspen will list for one report. Beyond this the `jobs` source would need far more
+/// API requests than even a personal access token allows in an hour.
+const MAX_RUNS: usize = 5000;
+
+/// Error for a period whose runs cannot all be listed.
+fn too_many_runs(detail: String) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}. No report generated, as the results would be incomplete. Reduce `days` (--days) \
+         to cover fewer workflow runs.",
+        detail
+    )
+}
 
 /// The GitHub API rate limit was reached.
 #[derive(Debug)]
@@ -366,7 +383,54 @@ impl std::error::Error for RateLimited {}
 /// Number of threads fetching the jobs of workflow runs concurrently.
 const JOB_WORKERS: usize = 8;
 
+/// Maximum number of attempts for one GitHub API request.
+const MAX_ATTEMPTS: u32 = 5;
+
+/// A failure worth retrying: a network error or a 5xx response.
+#[derive(Debug)]
+struct Transient(String);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
+
+/// GETs a GitHub API URL, retrying network errors and 5xx responses with
+/// exponential backoff (1s, 2s, 4s, 8s). Rate limits and other errors fail at once.
 fn get_json(client: &reqwest::blocking::Client, token: &str, url: &str) -> Result<String> {
+    get_json_with_backoff(client, token, url, std::time::Duration::from_secs(1))
+}
+
+fn get_json_with_backoff(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    url: &str,
+    base_delay: std::time::Duration,
+) -> Result<String> {
+    let mut attempt = 1;
+    loop {
+        match get_json_once(client, token, url) {
+            Err(e) if attempt < MAX_ATTEMPTS && e.downcast_ref::<Transient>().is_some() => {
+                let delay = base_delay * (1 << (attempt - 1));
+                eprintln!(
+                    "Attempt {}/{} failed ({}), retrying in {:.1}s",
+                    attempt,
+                    MAX_ATTEMPTS,
+                    e,
+                    delay.as_secs_f32()
+                );
+                std::thread::sleep(delay);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn get_json_once(client: &reqwest::blocking::Client, token: &str, url: &str) -> Result<String> {
     let response = client
         .get(url)
         .header("Authorization", format!("Bearer {}", token))
@@ -374,7 +438,7 @@ fn get_json(client: &reqwest::blocking::Client, token: &str, url: &str) -> Resul
         .header("X-GitHub-Api-Version", "2022-11-28")
         .header("User-Agent", "Aspen")
         .send()
-        .with_context(|| format!("Failed to send request to {}", url))?;
+        .map_err(|e| Transient(format!("Failed to send request to {}: {}", url, e)))?;
     let status = response.status();
     let rate_limited = status.as_u16() == 429
         || (status.as_u16() == 403
@@ -388,12 +452,16 @@ fn get_json(client: &reqwest::blocking::Client, token: &str, url: &str) -> Resul
         return Err(RateLimited.into());
     }
     if !status.is_success() {
-        bail!(
+        let message = format!(
             "GitHub API request {} failed: {} - {}",
             url,
             status.as_u16(),
             body
         );
+        if status.is_server_error() {
+            return Err(Transient(message).into());
+        }
+        bail!(message);
     }
     Ok(body)
 }
@@ -459,38 +527,161 @@ fn fetch_jobs_usage(token: &str, owner: &str, repo: &str, days: u32) -> Result<A
     })
 }
 
-fn collect_jobs_usage(token: &str, owner: &str, repo: &str, days: u32) -> Result<ActionsBill> {
+/// Lists the completed runs created between `start` and `end` (both inclusive, to the second).
+/// GitHub caps a filtered query at 1000 results, so a window holding more is halved and
+/// each half is listed on its own.
+fn list_runs(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    base: &str,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    runs: &mut Vec<Run>,
+) -> Result<()> {
     #[derive(serde::Deserialize)]
     struct Runs {
+        #[serde(default)]
+        total_count: usize,
         #[serde(default)]
         workflow_runs: Vec<Run>,
     }
 
-    let client = reqwest::blocking::Client::new();
-    let since = (chrono::Utc::now() - chrono::Duration::days(days as i64)).format("%Y-%m-%d");
-    let base = format!("https://api.github.com/repos/{}/{}/actions", owner, repo);
+    const FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+    let start = chrono::DateTime::from_timestamp(start.timestamp(), 0).unwrap_or(start);
+    let end = chrono::DateTime::from_timestamp(end.timestamp(), 0).unwrap_or(end);
+    let splittable = end > start;
 
-    // List the runs first, page by page.
-    let mut runs: Vec<Run> = Vec::new();
-    for page in 1..=MAX_RUN_PAGES {
+    let mut window: Vec<Run> = Vec::new();
+    let mut capped = false;
+    for page in 1..=(RUNS_QUERY_CAP / RUN_PAGE_SIZE) as u32 {
         let url = format!(
-            "{}/runs?status=completed&created=>={}&per_page=100&page={}",
-            base, since, page
+            "{}/runs?status=completed&created={}..{}&per_page={}&page={}",
+            base,
+            start.format(FORMAT),
+            end.format(FORMAT),
+            RUN_PAGE_SIZE,
+            page
         );
-        let listed: Runs = serde_json::from_str(&get_json(&client, token, &url)?)?;
-        let count = listed.workflow_runs.len();
-        runs.extend(listed.workflow_runs);
-        eprintln!("Listed {} workflow runs (page {})", runs.len(), page);
-        if count < 100 {
+        let listed: Runs = serde_json::from_str(&get_json(client, token, &url)?)?;
+        if page == 1 && listed.total_count > MAX_RUNS {
+            return Err(too_many_runs(format!(
+                "At least {} workflow runs between {} and {}, more than the {} Aspen can list",
+                listed.total_count,
+                start.format(FORMAT),
+                end.format(FORMAT),
+                MAX_RUNS
+            )));
+        }
+        if page == 1 && listed.total_count > RUNS_QUERY_CAP {
+            capped = true;
             break;
         }
-        if page == MAX_RUN_PAGES {
-            eprintln!(
-                "Warning: stopped after {} pages of workflow runs; reduce --days for complete data",
-                MAX_RUN_PAGES
-            );
+        let count = listed.workflow_runs.len();
+        window.extend(listed.workflow_runs);
+        eprintln!(
+            "Listed {} workflow runs (page {})",
+            runs.len() + window.len(),
+            page
+        );
+        if count < RUN_PAGE_SIZE {
+            break;
         }
     }
+    capped |= window.len() >= RUNS_QUERY_CAP;
+
+    if !capped {
+        runs.extend(window);
+        if runs.len() > MAX_RUNS {
+            return Err(too_many_runs(format!(
+                "More than {} workflow runs in the period, more than Aspen can list",
+                MAX_RUNS
+            )));
+        }
+        return Ok(());
+    }
+    if !splittable {
+        return Err(too_many_runs(format!(
+            "More than {} workflow runs were created at {}, the most GitHub returns for one query",
+            RUNS_QUERY_CAP,
+            start.format(FORMAT)
+        )));
+    }
+    eprintln!(
+        "More than {} workflow runs between {} and {}, splitting the period",
+        RUNS_QUERY_CAP,
+        start.format(FORMAT),
+        end.format(FORMAT)
+    );
+    let mid = start + (end - start) / 2;
+    list_runs(client, token, base, start, mid, runs)?;
+    list_runs(
+        client,
+        token,
+        base,
+        mid + chrono::Duration::seconds(1),
+        end,
+        runs,
+    )
+}
+
+/// Fails before fetching any job when the remaining API quota cannot cover one request per run.
+/// The `/rate_limit` endpoint does not count against the quota. If it cannot be read, the check
+/// is skipped and the rate limit error handling applies as usual.
+fn check_quota(client: &reqwest::blocking::Client, token: &str, runs: usize) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Core {
+        remaining: usize,
+        reset: i64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Resources {
+        core: Core,
+    }
+    #[derive(serde::Deserialize)]
+    struct RateLimit {
+        resources: Resources,
+    }
+
+    let Ok(body) = get_json(client, token, "https://api.github.com/rate_limit") else {
+        return Ok(());
+    };
+    let Ok(limit) = serde_json::from_str::<RateLimit>(&body) else {
+        return Ok(());
+    };
+    let core = limit.resources.core;
+    let reset = chrono::DateTime::from_timestamp(core.reset, 0)
+        .map(|t| t.format("%H:%M UTC").to_string())
+        .unwrap_or_else(|| "later".to_string());
+    eprintln!(
+        "GitHub API quota: {} requests remaining (resets at {}), about {} needed to fetch the jobs",
+        core.remaining, reset, runs
+    );
+    if core.remaining >= runs {
+        return Ok(());
+    }
+    bail!(
+        "Fetching the jobs of {} workflow runs needs about one API request per run, but only {} remain \
+         until the quota resets at {}. No report generated. Use a personal access token \
+         (5,000 requests per hour), reduce `days` (--days), or switch to the `billing` source, \
+         which needs far fewer requests.",
+        runs,
+        core.remaining,
+        reset
+    )
+}
+
+fn collect_jobs_usage(token: &str, owner: &str, repo: &str, days: u32) -> Result<ActionsBill> {
+    let client = reqwest::blocking::Client::new();
+    let end = chrono::Utc::now();
+    let start = end - chrono::Duration::days(days as i64);
+    let base = format!("https://api.github.com/repos/{}/{}/actions", owner, repo);
+
+    // List the runs first, splitting the period when it holds more than the API cap.
+    let mut runs: Vec<Run> = Vec::new();
+    list_runs(&client, token, &base, start, end, &mut runs)?;
+    let mut seen = std::collections::HashSet::new();
+    runs.retain(|r| seen.insert(r.id));
+    check_quota(&client, token, runs.len())?;
 
     // Then fetch the jobs of each run with a pool of worker threads.
     let total = runs.len();
@@ -537,4 +728,70 @@ fn collect_jobs_usage(token: &str, owner: &str, repo: &str, days: u32) -> Result
         bill.usage_items.extend(items);
     }
     Ok(bill)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    /// Serves one canned HTTP response per connection, in order, and returns the base URL.
+    /// The server thread ends once every response has been sent.
+    fn serve(responses: Vec<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                // Read the request headers up to the blank line.
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        url
+    }
+
+    const BAD_GATEWAY: &str =
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const NOT_FOUND: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    fn get(url: &str) -> Result<String> {
+        let client = reqwest::blocking::Client::new();
+        get_json_with_backoff(&client, "token", url, Duration::from_millis(1))
+    }
+
+    #[test]
+    fn retries_server_errors_then_succeeds() {
+        let url = serve(vec![BAD_GATEWAY, BAD_GATEWAY, OK]);
+        assert_eq!(get(&url).unwrap(), "{}");
+    }
+
+    #[test]
+    fn gives_up_after_max_attempts() {
+        let url = serve(vec![BAD_GATEWAY; MAX_ATTEMPTS as usize]);
+        let err = get(&url).unwrap_err();
+        assert!(err.to_string().contains("502"), "{}", err);
+    }
+
+    #[test]
+    fn does_not_retry_client_errors() {
+        // A second response is never served: a retry would hit a closed listener and
+        // fail with a send error instead of the 404.
+        let url = serve(vec![NOT_FOUND]);
+        let err = get(&url).unwrap_err();
+        assert!(err.to_string().contains("404"), "{}", err);
+        assert!(err.downcast_ref::<Transient>().is_none());
+    }
 }
