@@ -15,7 +15,7 @@ jobs:
   totals:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Sum the adopter badges
         run: scripts/adopters-totals.sh ADOPTERS.md adopters.json
       - name: Publish adopters.json
